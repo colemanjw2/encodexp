@@ -127,7 +127,7 @@ choose_dvd_bitrate_avg() {
   elif [[ "$secs" -le 6000 ]]; then
     echo "5200k"
   else
-    echo "3700k"
+    echo "4200k"
   fi
 }
 
@@ -193,6 +193,13 @@ case "$MODE" in
     DAR_DEC="$(ratio_from_frac "$DAR_FRAC")"
     DVD_FPS="$(choose_dvd_fps "$FPS_SRC")"
 
+    # Always define GOP before ffmpeg (set -u safety)
+    if [[ "$DVD_FPS" == "24000/1001" ]]; then
+      GOP="15"
+    else
+      GOP="18"
+    fi
+
     V_AVG="$(choose_dvd_bitrate_avg "$DUR_SECS")"
     V_MAX="8000k"
     VBV_BUF="1835k"
@@ -252,13 +259,15 @@ case "$MODE" in
     OUTPUT="$DIR/$NAME.DVD_NTSC_${ARTAG}.mpg"
 
     ffmpeg -hide_banner -y -i "$INPUT" \
-      -vf "$VF" \
+      -map 0:v:0 -map 0:a:0 \
+      -vf "${VF},fps=${DVD_FPS}" \
       -r "$DVD_FPS" \
       -c:v mpeg2video -pix_fmt yuv420p \
-      -b:v "$V_AVG" -maxrate "$V_MAX" -bufsize "$VBV_BUF" \
-      -g 18 -bf 2 \
+      -b:v "$V_AVG" -maxrate 8000k -minrate 0 -bufsize 1835k \
+      -g "$GOP" -bf 2 \
+      -flags +ildct+ilme \
       -c:a ac3 -b:a "$A_BR" -ac 2 -ar 48000 \
-      -f dvd \
+      -f vob \
       "$OUTPUT"
 
     echo "Wrote: $OUTPUT"
