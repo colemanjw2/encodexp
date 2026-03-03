@@ -1,0 +1,271 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+trap 'echo; echo "encodexp: error at line $LINENO (exit $?)" >&2' ERR
+
+print_splash() {
+  cat <<'SPLASH'
+
+
+        @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@                @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@       
+       @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@             @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@    
+       @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@           @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@  
+                        @@@@@@@@@@@@@@@@@@@@@@@@         @@@@@@@@@@@@                @@@@@@@@@@@@@@@
+      @@@@@@@@@@@          @@@@@@@@@@@@@@@@@@@@@@       @@@@@@@@@@@@@@@@@@@@@@@         @@@@@@@@@@@@
+      @@@@@@@@@@            @@@@@@@@@@@@@@@@@@@@@@    @@@@@@@@@@@@ @@@@@@@@@@@           @@@@@@@@@@@
+     @@@@@@@@@@@            @@@@@@@@@@@ @@@@@@@@@@   @@@@@@@@@@@  @@@@@@@@@@@@           @@@@@@@@@@@
+     @@@@@@@@@@            @@@@@@@@@@@@  @@@@@@@@@ @@@@@@@@@@@@   @@@@@@@@@@@            @@@@@@@@@@@
+    @@@@@@@@@@@           @@@@@@@@@@@@   @@@@@@@@@@@@@@@@@@@@     @@@@@@@@@@@          @@@@@@@@@@@@ 
+    @@@@@@@@@@@        @@@@@@@@@@@@@     @@@@@@@@@@@@@@@@@@       @@@@@@@@@@        @@@@@@@@@@@@@@  
+   @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@        @@@@@@@@@@@@@@@@       @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@    
+   @@@@@@@@@@@@@@@@@@@@@@@@@@@@@           @@@@@@@@@@@@@         @@@@@@@@@@@@@@@@@@@@@@@@@@@@       
+  @@@@@@@@@@@@@@@@@@@@@@@@@@                @@@@@@@@@@          @@@@@@@@@@@@@@@@@@@@@@@@@           
+  @@@@@@@@@@@@@@@@@@@@                      @@@@@@@@@           @@@@@@@@@@@@@@@@@@@@                
+                                             @@@@@@                                                 
+                                              @@@@                                                  
+                                              @@                                                    
+             @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@                  
+    @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@         
+@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@      
+@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@                   @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@     
+ @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@      
+      @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@            
+                @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@                     
+
+  encodexp: DVD authoring pipeline (Mac encode -> XP DVD authoring)
+
+  Coleman Electronics DVD Disc Foundry - v1.0
+  Created in 2026 by joshuacolemanmakes.wordpress.com
+
+SPLASH
+}
+
+print_splash
+
+if [[ "${1:-}" == "" ]]; then
+  echo "Usage: encodexp /full/path/to/video"
+  exit 1
+fi
+
+INPUT="$1"
+if [[ ! -f "$INPUT" ]]; then
+  echo "Error: file not found: $INPUT"
+  exit 1
+fi
+
+DIR="$(dirname "$INPUT")"
+BASENAME="$(basename "$INPUT")"
+NAME="${BASENAME%.*}"
+
+# ---- detection helpers (ffprobe-less, non-fatal) ----
+inspect_ffmpeg() {
+  ffmpeg -hide_banner -i "$INPUT" 2>&1 || true
+}
+
+get_video_line() {
+  inspect_ffmpeg | awk '/Stream.*Video:/ {print; exit}'
+}
+
+get_duration_hms() {
+  inspect_ffmpeg | awk '
+    /Duration:/ {
+      # prints token after "Duration:"
+      for (i=1; i<=NF; i++) if ($i ~ /^Duration:$/) { gsub(/,/, "", $(i+1)); print $(i+1); exit }
+    }'
+}
+
+parse_dar_frac() {
+  echo "$1" | awk '
+    match($0, /DAR [0-9]+:[0-9]+/) {
+      s=substr($0, RSTART, RLENGTH);
+      sub(/^DAR /,"",s);
+      print s;
+      exit
+    }'
+}
+
+parse_fps() {
+  echo "$1" | awk '
+    match($0, /[0-9]+(\.[0-9]+)? fps/) {
+      s=substr($0, RSTART, RLENGTH);
+      sub(/ fps$/,"",s);
+      print s;
+      exit
+    }'
+}
+
+hms_to_seconds() {
+  local hms="$1"
+  echo "$hms" | awk -F: '{
+    hh=$1; mm=$2; ss=$3;
+    sub(/\..*/, "", ss);
+    print (hh*3600 + mm*60 + ss)
+  }'
+}
+
+ratio_from_frac() {
+  local frac="$1"
+  awk -F: 'NF==2 { printf "%.6f\n", $1/$2 }' <<<"$frac"
+}
+
+choose_dvd_fps() {
+  local fps="$1"
+  awk -v f="$fps" '
+    function abs(x){return x<0?-x:x}
+    BEGIN{
+      if (abs(f-23.976)<0.20 || abs(f-24.0)<0.20) { print "24000/1001"; exit }
+      if (abs(f-25.0)<0.20) { print "25"; exit }
+      if (abs(f-29.97)<0.25 || abs(f-30.0)<0.25) { print "30000/1001"; exit }
+      print "30000/1001"
+    }'
+}
+
+choose_dvd_bitrate_avg() {
+  local secs="$1"
+  if [[ "$secs" -le 3600 ]]; then
+    echo "6500k"
+  elif [[ "$secs" -le 6000 ]]; then
+    echo "5200k"
+  else
+    echo "4200k"
+  fi
+}
+
+choose_ac3_bitrate() {
+  local secs="$1"
+  if [[ "$secs" -le 6000 ]]; then
+    echo "224k"
+  else
+    echo "192k"
+  fi
+}
+
+choose_aspect_mode_auto() {
+  # Input: decimal DAR (e.g. 2.40)
+  # Output: one of: 4x3 | 16x9 | scope
+  awk -v d="$1" 'BEGIN{
+    if (d<=1.40) print "4x3";
+    else if (d<=1.86) print "16x9";
+    else print "scope";
+  }'
+}
+
+echo
+echo "encodexp: choose a profile"
+echo "  1) XP VLC stream (MKV, Xvid+MP3)"
+echo "  2) DVD-Video compliant (NTSC MPEG-2 + AC3)"
+echo
+read -r -p "Selection [1-2]: " MODE
+
+case "$MODE" in
+  1)
+    OUTPUT="$DIR/$NAME.XP_STREAM.mkv"
+    ffmpeg -hide_banner -y -i "$INPUT" \
+      -vf "scale=720:-2" \
+      -c:v libxvid -qscale:v 4 \
+      -c:a libmp3lame -b:a 160k -ac 2 -ar 48000 \
+      "$OUTPUT"
+    echo "Wrote: $OUTPUT"
+    ;;
+
+  2)
+    VLINE="$(get_video_line)"
+    DUR_HMS="$(get_duration_hms)"
+
+    if [[ -z "$VLINE" ]]; then
+      echo "Error: could not find a video stream line in ffmpeg output." >&2
+      echo "ffmpeg output (first 30 lines):" >&2
+      inspect_ffmpeg | head -n 30 >&2
+      exit 1
+    fi
+
+    DAR_FRAC="$(parse_dar_frac "$VLINE")"
+    FPS_SRC="$(parse_fps "$VLINE")"
+
+    if [[ -z "$DAR_FRAC" || -z "$FPS_SRC" || -z "$DUR_HMS" ]]; then
+      echo "Error: auto-detect failed." >&2
+      echo "Video line: $VLINE" >&2
+      echo "Duration:   ${DUR_HMS:-<none>}" >&2
+      exit 1
+    fi
+
+    DUR_SECS="$(hms_to_seconds "$DUR_HMS")"
+    DAR_DEC="$(ratio_from_frac "$DAR_FRAC")"
+    DVD_FPS="$(choose_dvd_fps "$FPS_SRC")"
+
+    V_AVG="$(choose_dvd_bitrate_avg "$DUR_SECS")"
+    V_MAX="8000k"
+    VBV_BUF="1835k"
+    A_BR="$(choose_ac3_bitrate "$DUR_SECS")"
+
+    echo
+    echo "Detected:"
+    echo "  Duration: $DUR_HMS (~${DUR_SECS}s)"
+    echo "  DAR: $DAR_FRAC (~$DAR_DEC)"
+    echo "  FPS: $FPS_SRC  -> DVD fps: $DVD_FPS"
+    echo "Chosen DVD5 bitrates:"
+    echo "  Video avg: $V_AVG   max: $V_MAX"
+    echo "  Audio: AC3 $A_BR"
+
+    echo
+    echo "DVD aspect handling:"
+    echo "  a) AUTO (recommended)"
+    echo "  b) Force 16:9 anamorphic"
+    echo "  c) Force 4:3"
+    read -r -p "Selection [a-c]: " ARMODE
+
+    SAR="32/27"
+    ARTAG="16x9"
+    VF=""
+
+    case "$ARMODE" in
+      a|A)
+        AUTO_MODE="$(choose_aspect_mode_auto "$DAR_DEC")"
+        if [[ "$AUTO_MODE" == "4x3" ]]; then
+          SAR="8/9"; ARTAG="4x3"
+          VF="scale=-2:480:flags=lanczos,pad=720:480:(ow-iw)/2:(oh-ih)/2,setsar=${SAR}"
+          echo "AUTO chose: 4:3 (pillarbox as needed)"
+        elif [[ "$AUTO_MODE" == "16x9" ]]; then
+          SAR="32/27"; ARTAG="16x9"
+          VF="scale=720:480:flags=lanczos,setsar=${SAR}"
+          echo "AUTO chose: 16:9 anamorphic (fill frame)"
+        else
+          SAR="32/27"; ARTAG="16x9_scope"
+          VF="scale=720:-2:flags=lanczos,pad=720:480:(ow-iw)/2:(oh-ih)/2,setsar=${SAR}"
+          echo "AUTO chose: 16:9 anamorphic + letterbox (scope)"
+        fi
+        ;;
+      b|B)
+        SAR="32/27"; ARTAG="16x9_forced"
+        VF="scale=720:-2:flags=lanczos,pad=720:480:(ow-iw)/2:(oh-ih)/2,setsar=${SAR}"
+        ;;
+      c|C)
+        SAR="8/9"; ARTAG="4x3_forced"
+        VF="scale=-2:480:flags=lanczos,pad=720:480:(ow-iw)/2:(oh-ih)/2,setsar=${SAR}"
+        ;;
+      *)
+        echo "Invalid selection." >&2
+        exit 1
+        ;;
+    esac
+
+    OUTPUT="$DIR/$NAME.DVD_NTSC_${ARTAG}.mpg"
+
+    ffmpeg -hide_banner -y -i "$INPUT" \
+      -vf "$VF" \
+      -r "$DVD_FPS" \
+      -c:v mpeg2video -pix_fmt yuv420p \
+      -b:v "$V_AVG" -maxrate "$V_MAX" -bufsize "$VBV_BUF" \
+      -g 18 -bf 2 \
+      -c:a ac3 -b:a "$A_BR" -ac 2 -ar 48000 \
+      -f dvd \
+      "$OUTPUT"
+
+    echo "Wrote: $OUTPUT"
+    ;;
+
+  *)
+    echo "Invalid selection."
+    exit 1
+    ;;
+esac
