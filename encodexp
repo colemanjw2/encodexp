@@ -127,7 +127,7 @@ choose_dvd_bitrate_avg() {
   elif [[ "$secs" -le 6000 ]]; then
     echo "5200k"
   else
-    echo "4200k"
+    echo "3700k"
   fi
 }
 
